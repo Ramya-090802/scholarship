@@ -1,0 +1,264 @@
+/* GetStartedPage.css - Minimal, Compact Portal Chooser (No Images, Reduced Box Sizes) */
+
+:root {
+  --portal-student-accent: #1f4fd8;
+  --portal-student-tint: #dce8fb;
+  --portal-student-text: #12213b;
+
+  --portal-verifier-accent: #0f9d74;
+  --portal-verifier-tint: #e3f7ef;
+  --portal-verifier-text: #074e38;
+
+  --portal-provider-accent: #ea580c;
+  --portal-provider-tint: #fef3c7;
+  --portal-provider-text: #7c2d12;
+
+  --portal-admin-accent: #5b3fd6;
+  --portal-admin-tint: #ede9fe;
+  --portal-admin-text: #2e1065;
+}
+
+.portal-chooser-page {
+  position: relative;
+  min-height: 100vh;
+  background-color: #f8fafc;
+  color: #12213b;
+  font-family: 'Instrument Sans', sans-serif;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+/* ─── Top Left Back to Home Button ────────────────────────────────────────── */
+.portal-back-btn {
+  position: absolute;
+  top: 1.75rem;
+  left: 2rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 1.15rem;
+  background: #ffffff;
+  color: #475569;
+  border: 1px solid #e2e8f0;
+  border-radius: 9999px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  z-index: 50;
+}
+
+.portal-back-btn:hover {
+  color: #1f4fd8;
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  transform: translateX(-3px);
+  box-shadow: 0 4px 12px rgba(31, 79, 216, 0.1);
+}
+
+.portal-back-btn:focus-visible {
+  outline: 2px solid #1f4fd8;
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .portal-back-btn {
+    top: 1rem;
+    left: 1rem;
+    padding: 0.45rem 0.85rem;
+    font-size: 0.82rem;
+  }
+}
+
+/* ─── Main Content Container (Centered & Compact) ─────────────────────────── */
+.portal-main {
+  flex: 1;
+  max-width: 520px;
+  margin: 0 auto;
+  width: 100%;
+  padding: 2.5rem 1.25rem 4rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.portal-logo-wrap {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 1.35rem;
+}
+
+.portal-main-logo {
+  height: 84px;
+  width: auto;
+  max-width: 320px;
+  object-fit: contain;
+  display: block;
+  mix-blend-mode: multiply;
+  transition: transform 0.2s ease;
+}
+
+.portal-main-logo:hover {
+  transform: scale(1.02);
+}
+
+.portal-heading {
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-size: 1.75rem;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: #12213b;
+  text-align: center;
+  margin: 0 0 1.5rem;
+}
+
+/* ─── Compact Banners Stack ───────────────────────────────────────────────── */
+.portal-banners-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  width: 100%;
+}
+
+.portal-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 58px;
+  min-height: 58px;
+  border-radius: 14px;
+  text-decoration: none;
+  padding: 0 1.15rem 0 1.35rem;
+  box-sizing: border-box;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+  box-shadow: 0 2px 6px rgba(18, 33, 59, 0.04);
+  cursor: pointer;
+}
+
+.portal-banner:hover {
+  transform: translateY(-2px);
+}
+
+.portal-banner:focus-visible {
+  outline-offset: 2px;
+}
+
+/* Individual Portal Themes */
+.portal-banner-student {
+  background-color: var(--portal-student-tint);
+  border: 1.5px solid var(--portal-student-accent);
+}
+.portal-banner-student:hover {
+  box-shadow: 0 8px 18px rgba(31, 79, 216, 0.15);
+}
+.portal-banner-student:focus-visible {
+  outline: 2.5px solid var(--portal-student-accent);
+}
+
+.portal-banner-verifier {
+  background-color: var(--portal-verifier-tint);
+  border: 1.5px solid var(--portal-verifier-accent);
+}
+.portal-banner-verifier:hover {
+  box-shadow: 0 8px 18px rgba(15, 157, 116, 0.15);
+}
+.portal-banner-verifier:focus-visible {
+  outline: 2.5px solid var(--portal-verifier-accent);
+}
+
+.portal-banner-provider {
+  background-color: var(--portal-provider-tint);
+  border: 1.5px solid var(--portal-provider-accent);
+}
+.portal-banner-provider:hover {
+  box-shadow: 0 8px 18px rgba(234, 88, 12, 0.15);
+}
+.portal-banner-provider:focus-visible {
+  outline: 2.5px solid var(--portal-provider-accent);
+}
+
+.portal-banner-admin {
+  background-color: var(--portal-admin-tint);
+  border: 1.5px solid var(--portal-admin-accent);
+}
+.portal-banner-admin:hover {
+  box-shadow: 0 8px 18px rgba(91, 63, 214, 0.15);
+}
+.portal-banner-admin:focus-visible {
+  outline: 2.5px solid var(--portal-admin-accent);
+}
+
+/* Portal Title */
+.portal-banner-title {
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0;
+  line-height: 1.2;
+}
+
+.title-student { color: var(--portal-student-text); }
+.title-verifier { color: var(--portal-verifier-text); }
+.title-provider { color: var(--portal-provider-text); }
+.title-admin { color: var(--portal-admin-text); }
+
+/* Right Section: Compact Circular Arrow */
+.portal-arrow-circle {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.portal-banner:hover .portal-arrow-circle {
+  transform: translateX(3px);
+}
+
+.circle-student { background-color: var(--portal-student-accent); }
+.circle-verifier { background-color: var(--portal-verifier-accent); }
+.circle-provider { background-color: var(--portal-provider-accent); }
+.circle-admin { background-color: var(--portal-admin-accent); }
+
+/* ─── Responsive Adjustments ──────────────────────────────────────────────── */
+@media (max-width: 560px) {
+  .portal-main {
+    padding: 2rem 1rem 3rem;
+  }
+  .portal-logo-wrap {
+    margin-bottom: 0.9rem;
+  }
+  .portal-main-logo {
+    height: 44px;
+    max-width: 190px;
+  }
+  .portal-heading {
+    font-size: 1.5rem;
+    margin-bottom: 1.25rem;
+  }
+  .portal-banner {
+    height: 52px;
+    min-height: 52px;
+    border-radius: 12px;
+    padding: 0 1rem;
+  }
+  .portal-banner-title {
+    font-size: 1.05rem;
+  }
+  .portal-arrow-circle {
+    width: 30px;
+    height: 30px;
+  }
+}
