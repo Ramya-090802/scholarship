@@ -1,7 +1,6 @@
 # ── Environment files & backups (NEVER commit these) ──────────────────────────
 .env
 .env.*
-.env*.local
 backend/.env
 !backend/.env.example
 frontend/.env
@@ -31,6 +30,14 @@ Thumbs.db
 
 # ── Tesseract trained data (large binary) ─────────────────────────────────────
 backend/eng.traineddata
+*.traineddata
 
 # ── Uploaded files ────────────────────────────────────────────────────────────
 backend/uploads/
+
+# ── Python / AI Engine ────────────────────────────────────────────────────────
+venv/
+ai-engine/venv/
+__pycache__/
+*.pyc
+*.pyo
