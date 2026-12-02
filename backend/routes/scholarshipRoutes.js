@@ -9,14 +9,14 @@ import Application from "../models/Application.js";
 import SavedScholarship from "../models/SavedScholarship.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireRole } from "../middleware/roles.js";
-import { evaluate } from "../services/ruleEngine.js";
+import { evaluate, checkEligibility, hasStateRestriction, hasCategoryRestriction, PUBLISHED_SCHOLARSHIP_FILTER } from "../services/eligibility.js";
 import { tokenizeQuery } from "../services/matching.js";
 import { DOC_TYPES } from "../config/documentTypes.js";
 
 const router = express.Router();
 
 const allowedFields = [
-  "title", "provider", "description", "educationLevels",
+  "title", "provider", "description", "educationLevels", "eligibleCourses",
   "eligibleStates", "eligibleCategories", "minMarksPercentage",
   "maxFamilyIncome", "deadline", "amount", "amountPeriod", "status",
   "applicationUrl", "sourceUrl", "lastVerifiedAt", "isActive"
@@ -30,128 +30,12 @@ const getScholarshipData = (body) => {
   return data;
 };
 
-// ─── Eligibility rule engine (deterministic — never AI) ──────────────────────
-// Checks a student profile against a scholarship's rules.
-// Returns { eligible, matchScore, rulesChecked[] }
-function checkEligibility(scholarship, profile) {
-  const rules = [];
-  let passed = 0;
-  let total = 0;
-
-  // Rule 1: Family income
-  if (scholarship.maxFamilyIncome != null) {
-    total++;
-    const rawIncome = profile?.income != null ? Number(profile.income) : (profile?.annualFamilyIncome ?? profile?.familyIncome ?? null);
-    const studentVal = rawIncome != null && !isNaN(rawIncome) ? rawIncome : null;
-    const ok = studentVal != null && studentVal <= scholarship.maxFamilyIncome;
-    const missing = studentVal == null;
-    rules.push({
-      rule: "Family income",
-      clauseRef: "Official eligibility rule – income limit",
-      studentValue: studentVal != null ? `₹${studentVal.toLocaleString("en-IN")}` : "Not provided",
-      threshold: `≤ ₹${scholarship.maxFamilyIncome.toLocaleString("en-IN")}`,
-      passed: missing ? null : ok,
-      missing
-    });
-    if (ok) passed++;
-  }
-
-  // Rule 2: Minimum marks
-  if (scholarship.minMarksPercentage != null) {
-    total++;
-    const rawMarks = profile?.marks != null ? Number(profile.marks) : (profile?.marksPercentage != null ? Number(profile.marksPercentage) : (profile?.previousPercentage != null ? Number(profile.previousPercentage) : null));
-    const studentVal = rawMarks != null && !isNaN(rawMarks) ? rawMarks : null;
-    const ok = studentVal != null && studentVal >= scholarship.minMarksPercentage;
-    const missing = studentVal == null;
-    rules.push({
-      rule: "Academic marks",
-      clauseRef: "Official eligibility rule – minimum marks",
-      studentValue: studentVal != null ? `${studentVal}%` : "Not provided",
-      threshold: `≥ ${scholarship.minMarksPercentage}%`,
-      passed: missing ? null : ok,
-      missing
-    });
-    if (ok) passed++;
-  }
-
-  // Rule 3: State residency
-  if (scholarship.eligibleStates?.length > 0) {
-    total++;
-    const studentState = profile?.state ?? null;
-    const ok = studentState != null &&
-      scholarship.eligibleStates.map(s => s.toLowerCase()).includes(studentState.toLowerCase());
-    const missing = studentState == null;
-    rules.push({
-      rule: "State residency",
-      clauseRef: "Official eligibility rule – eligible states",
-      studentValue: studentState ?? "Not provided",
-      threshold: scholarship.eligibleStates.join(", "),
-      passed: missing ? null : ok,
-      missing
-    });
-    if (ok) passed++;
-  }
-
-  // Rule 4: Education level
-  if (scholarship.educationLevels?.length > 0) {
-    total++;
-    const studentLevel = profile?.educationLevel ?? profile?.level ?? null;
-    const ok = studentLevel != null &&
-      scholarship.educationLevels.map(l => l.toLowerCase()).includes(studentLevel.toLowerCase());
-    const missing = studentLevel == null;
-    rules.push({
-      rule: "Education level",
-      clauseRef: "Official eligibility rule – course level",
-      studentValue: studentLevel ?? "Not provided",
-      threshold: scholarship.educationLevels.join(", "),
-      passed: missing ? null : ok,
-      missing
-    });
-    if (ok) passed++;
-  }
-
-  // Rule 5: Category
-  if (scholarship.eligibleCategories?.length > 0) {
-    total++;
-    const studentCat = profile?.category ?? null;
-    const ok = studentCat != null &&
-      scholarship.eligibleCategories.map(c => c.toLowerCase()).includes(studentCat.toLowerCase());
-    const missing = studentCat == null;
-    rules.push({
-      rule: "Category / caste",
-      clauseRef: "Official eligibility rule – eligible categories",
-      studentValue: studentCat ?? "Not provided",
-      threshold: scholarship.eligibleCategories.join(", "),
-      passed: missing ? null : ok,
-      missing
-    });
-    if (ok) passed++;
-  }
-
-  const matchScore = total > 0 ? Math.round((passed / total) * 100) : 100;
-  const missingCount = rules.filter(r => r.missing).length;
-  const failedCount  = rules.filter(r => r.passed === false && !r.missing).length;
-
-  let status = "eligible";
-  if (failedCount > 0)       status = "not_eligible";
-  else if (missingCount > 0) status = "incomplete";
-  else if (matchScore === 100) status = "eligible";
-
-  return {
-    eligible: status === "eligible",
-    matchScore,
-    status,
-    passedCount: passed,
-    totalCount: total,
-    conditionsMet: { passed, total },
-    rulesChecked: rules
-  };
-}
+// ─── Eligibility evaluation uses shared services/eligibility.js ──────────────
 
 // ─── GET /scholarships — public list ─────────────────────────────────────────
 router.get("/", async (req, res) => {
   try {
-    const scholarships = await Scholarship.find({ isActive: true }).sort({ deadline: 1 });
+    const scholarships = await Scholarship.find(PUBLISHED_SCHOLARSHIP_FILTER).sort({ deadline: 1 });
     res.json({ count: scholarships.length, scholarships });
   } catch (err) {
     res.status(500).json({ message: "Unable to retrieve scholarships" });
@@ -162,7 +46,7 @@ router.get("/", async (req, res) => {
 router.get("/recommendations", requireAuth, async (req, res) => {
   try {
     const [scholarships, profile, userApps, savedList] = await Promise.all([
-      Scholarship.find({ isActive: true }).sort({ deadline: 1 }),
+      Scholarship.find(PUBLISHED_SCHOLARSHIP_FILTER).sort({ deadline: 1 }),
       StudentProfile.findOne({ userId: req.userId }),
       Application.find({ studentId: req.userId, status: { $ne: "withdrawn" } }),
       SavedScholarship.find({ userId: req.userId })
@@ -196,9 +80,9 @@ router.get("/recommendations", requireAuth, async (req, res) => {
     });
 
     // Sort: eligible first, then almost, then incomplete, then not eligible
-    const order = { eligible: 0, incomplete: 1, not_eligible: 2 };
+    const order = { eligible: 0, almost_eligible: 1, incomplete: 2, not_eligible: 3 };
     results.sort((a, b) =>
-      (order[a.eligibilityStatus] ?? 2) - (order[b.eligibilityStatus] ?? 2) ||
+      (order[a.eligibilityStatus] ?? 3) - (order[b.eligibilityStatus] ?? 3) ||
       b.matchScore - a.matchScore
     );
 
@@ -230,7 +114,7 @@ router.get("/:id/eligibility", requireAuth, async (req, res) => {
       return res.status(400).json({ message: "Invalid scholarship ID" });
 
     const [scholarship, profile, userDocs] = await Promise.all([
-      Scholarship.findById(req.params.id),
+      Scholarship.findOne({ _id: req.params.id, ...PUBLISHED_SCHOLARSHIP_FILTER }),
       StudentProfile.findOne({ userId: req.userId }),
       Document.find({ userId: req.userId }),
     ]);
@@ -334,7 +218,7 @@ router.get("/:id/checklist", requireAuth, async (req, res) => {
       return res.status(400).json({ message: "Invalid scholarship ID" });
 
     const [scholarship, studentDocs] = await Promise.all([
-      Scholarship.findById(req.params.id),
+      Scholarship.findOne({ _id: req.params.id, ...PUBLISHED_SCHOLARSHIP_FILTER }),
       Document.find({ userId: req.userId }).sort({ version: -1, createdAt: -1 }),
     ]);
 
@@ -377,7 +261,7 @@ router.get("/:id/checklist", requireAuth, async (req, res) => {
       });
     }
 
-    if (scholarship.eligibleStates?.length) {
+    if (hasStateRestriction(scholarship.eligibleStates)) {
       const doc = latestDocByType.get("id_proof") || latestDocByType.get("aadhaar");
       items.push({
         item: "Domicile / residence certificate",
@@ -391,7 +275,7 @@ router.get("/:id/checklist", requireAuth, async (req, res) => {
       });
     }
 
-    if (scholarship.eligibleCategories?.length) {
+    if (hasCategoryRestriction(scholarship.eligibleCategories)) {
       const doc = latestDocByType.get("caste_certificate");
       items.push({
         item: "Category / caste certificate",

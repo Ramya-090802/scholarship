@@ -4,6 +4,36 @@
  * Never uses AI guesses for eligibility decisions.
  */
 
+const UNRESTRICTED_STATE_VALUES = new Set(["all", "all india"]);
+const UNRESTRICTED_CATEGORY_VALUES = new Set(["all", "all categories"]);
+const UNRESTRICTED_COURSE_VALUES = new Set(["all", "all courses"]);
+
+/**
+ * Returns true only when eligibleStates restricts residency to specific states/UTs.
+ * Empty lists or ["All India"] / ["All"] (case-insensitive) mean no state restriction.
+ */
+export function hasStateRestriction(eligibleStates) {
+  if (!Array.isArray(eligibleStates) || eligibleStates.length === 0) return false;
+  return !eligibleStates.some((s) => UNRESTRICTED_STATE_VALUES.has(String(s || "").trim().toLowerCase()));
+}
+
+/**
+ * Returns true only when eligibleCategories restricts eligibility to specific categories.
+ * Empty lists or ["All"] (case-insensitive) mean no category restriction.
+ */
+export function hasCategoryRestriction(eligibleCategories) {
+  if (!Array.isArray(eligibleCategories) || eligibleCategories.length === 0) return false;
+  return !eligibleCategories.some((c) => UNRESTRICTED_CATEGORY_VALUES.has(String(c || "").trim().toLowerCase()));
+}
+
+/**
+ * Returns true only when eligibleCourses restricts eligibility to specific courses.
+ */
+export function hasCourseRestriction(eligibleCourses) {
+  if (!Array.isArray(eligibleCourses) || eligibleCourses.length === 0) return false;
+  return !eligibleCourses.some((c) => UNRESTRICTED_COURSE_VALUES.has(String(c || "").trim().toLowerCase()));
+}
+
 export function evaluate(scholarship, profile) {
   const rules = [];
   let passed = 0;
@@ -44,16 +74,18 @@ export function evaluate(scholarship, profile) {
   }
 
   // 3. State Residency Rule
-  if (scholarship.eligibleStates && scholarship.eligibleStates.length > 0) {
+  if (hasStateRestriction(scholarship.eligibleStates)) {
     total++;
     const state = profile?.state ? String(profile.state).trim().toLowerCase() : null;
-    const ok = state != null && scholarship.eligibleStates.some((s) => s.toLowerCase() === state);
-    const missing = state == null;
+    const ok = state != null && scholarship.eligibleStates.some((s) => String(s || "").trim().toLowerCase() === state);
+    const missing = !state;
+    const threshold = scholarship.eligibleStates.join(", ");
     rules.push({
       rule: "State residency",
       clauseRef: "Official eligibility rule – state domicile",
-      studentValue: profile?.state ?? "Not provided",
-      threshold: scholarship.eligibleStates.join(", "),
+      requirement: `Eligible states: ${threshold}`,
+      studentValue: profile?.state || "Not provided",
+      threshold,
       passed: missing ? null : ok,
       missing,
     });
@@ -65,13 +97,15 @@ export function evaluate(scholarship, profile) {
     total++;
     const rawLevel = profile?.level || profile?.educationLevel;
     const level = rawLevel ? String(rawLevel).trim().toLowerCase() : null;
-    const ok = level != null && scholarship.educationLevels.some((l) => l.toLowerCase() === level);
-    const missing = level == null;
+    const ok = level != null && scholarship.educationLevels.some((l) => String(l || "").trim().toLowerCase() === level);
+    const missing = !level;
+    const threshold = scholarship.educationLevels.join(", ");
     rules.push({
       rule: "Education level",
       clauseRef: "Official eligibility rule – course level",
-      studentValue: rawLevel ?? "Not provided",
-      threshold: scholarship.educationLevels.join(", "),
+      requirement: `Must be enrolled in: ${threshold}`,
+      studentValue: rawLevel || "Not provided",
+      threshold,
       passed: missing ? null : ok,
       missing,
     });
@@ -79,19 +113,43 @@ export function evaluate(scholarship, profile) {
   }
 
   // 5. Social Category / Caste Rule
-  if (scholarship.eligibleCategories && scholarship.eligibleCategories.length > 0) {
+  if (hasCategoryRestriction(scholarship.eligibleCategories)) {
     total++;
-    const category = profile?.category ? String(profile.category).trim() : null;
+    const rawCategory = profile?.category != null ? String(profile.category).trim() : "";
+    const category = rawCategory && rawCategory !== "Prefer not to say" ? rawCategory : null;
     const ok =
       category != null &&
-      category !== "Prefer not to say" &&
-      scholarship.eligibleCategories.some((c) => c.toLowerCase() === category.toLowerCase());
-    const missing = category == null || category === "Prefer not to say";
+      scholarship.eligibleCategories.some((c) => String(c || "").trim().toLowerCase() === category.toLowerCase());
+    const missing = category == null;
+    const threshold = scholarship.eligibleCategories.join(", ");
     rules.push({
       rule: "Social category",
       clauseRef: "Official eligibility rule – affirmative action category",
+      requirement: `Eligible categories: ${threshold}`,
       studentValue: category ?? "Not provided",
-      threshold: scholarship.eligibleCategories.join(", "),
+      threshold,
+      passed: missing ? null : ok,
+      missing,
+    });
+    if (ok) passed++;
+  }
+
+  // 6. Course / Discipline Rule
+  if (hasCourseRestriction(scholarship.eligibleCourses)) {
+    total++;
+    const rawCourse = profile?.course != null ? String(profile.course).trim() : "";
+    const course = rawCourse || null;
+    const ok =
+      course != null &&
+      scholarship.eligibleCourses.some((c) => String(c || "").trim().toLowerCase() === course.toLowerCase());
+    const missing = course == null;
+    const threshold = scholarship.eligibleCourses.join(", ");
+    rules.push({
+      rule: "Course / stream",
+      clauseRef: "Official eligibility rule – eligible courses",
+      requirement: `Eligible courses: ${threshold}`,
+      studentValue: course ?? "Not provided",
+      threshold,
       passed: missing ? null : ok,
       missing,
     });
@@ -131,4 +189,4 @@ export function evaluate(scholarship, profile) {
   };
 }
 
-export default { evaluate };
+export default { evaluate, hasStateRestriction, hasCategoryRestriction, hasCourseRestriction };

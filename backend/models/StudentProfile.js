@@ -24,8 +24,8 @@ const studentProfileSchema = new mongoose.Schema(
 
     category: {
       type: String,
-      enum: ["General", "OBC", "SC", "ST", "EWS"],
-      default: "General",
+      enum: [null, "General", "OBC", "SC", "ST", "EWS"],
+      default: null,
     },
 
     state: {
