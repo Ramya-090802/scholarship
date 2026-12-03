@@ -12,7 +12,9 @@ import {
   checkEligibility,
   checkRecommendationEligibility,
   PUBLISHED_SCHOLARSHIP_FILTER,
+  ALMOST_ELIGIBLE_GAP_THRESHOLD,
 } from "../services/eligibility.js";
+import { buildExplanation, TEMPLATE_REVIEW_STATUS } from "../services/eligibilityExplanation.js";
 import { hasCourseRestriction } from "../services/ruleEngine.js";
 import { syncStudentEvaluations } from "../services/evaluations.js";
 import { extractionQueue, getOcrLangs } from "../services/extraction.js";
@@ -33,6 +35,7 @@ import StudentQuestion from "../models/StudentQuestion.js";
 import RecommendationEvent, { logRecommendationEvents } from "../models/RecommendationEvent.js";
 
 import { providerScholarshipsController } from "../controllers/provider/providerScholarshipsController.js";
+import { scholarshipController } from "../controllers/scholarships/scholarshipController.js";
 import { studentScholarshipsController } from "../controllers/student/studentScholarshipsController.js";
 import { studentDocumentsController } from "../controllers/student/studentDocumentsController.js";
 import { studentApplicationsController } from "../controllers/student/studentApplicationsController.js";
@@ -140,7 +143,7 @@ describe("eligibility", () => {
     assert.equal(evalRes.rulesChecked[0].missing, true);
 
     const recRes = checkRecommendationEligibility(doc.toObject(), scholarship);
-    assert.equal(recRes.status, "needs_information");
+    assert.equal(recRes.status, "incomplete");
   });
 
   it("Scholarship supports eligibleCourses and ruleEngine enforces it", async () => {
@@ -165,6 +168,217 @@ describe("eligibility", () => {
     const missingRes = evaluate(sch, {});
     assert.equal(missingRes.status, "incomplete");
     assert.equal(missingRes.rulesChecked[0].missing, true);
+  });
+
+  it("evaluates requiredDocuments as conditions where only verified counts as pass", () => {
+    const scholarship = {
+      minMarksPercentage: 75,
+      maxFamilyIncome: 200000,
+      requiredDocuments: ["income_certificate"],
+    };
+    const profile = { marks: 80, income: 150000 };
+
+    // Missing document -> incomplete
+    const missingDocRes = evaluate(scholarship, profile, []);
+    assert.equal(missingDocRes.status, "incomplete");
+    assert.equal(missingDocRes.eligible, false);
+    assert.equal(missingDocRes.conditions.length, 3);
+    assert.equal(missingDocRes.conditions[2].kind, "document");
+    assert.equal(missingDocRes.conditions[2].result, "missing");
+    assert.equal(missingDocRes.documentsStatus.missingCount, 1);
+    assert.equal(missingDocRes.missingItems[0].type, "document");
+    assert.equal(missingDocRes.missingItems[0].key, "income_certificate");
+
+    // Uploaded / extracted (pending) -> pending, still incomplete
+    const pendingRes = evaluate(scholarship, profile, [{ type: "income_certificate", status: "extracted", version: 1 }]);
+    assert.equal(pendingRes.status, "incomplete");
+    assert.equal(pendingRes.conditions[2].result, "pending");
+
+    // Rejected or reupload_requested -> rejected, still incomplete
+    const rejectedRes = evaluate(scholarship, profile, [{ type: "income_certificate", status: "reupload_requested", version: 1 }]);
+    assert.equal(rejectedRes.status, "incomplete");
+    assert.equal(rejectedRes.conditions[2].result, "rejected");
+
+    // Latest version verified -> eligible
+    const verifiedRes = evaluate(scholarship, profile, [
+      { type: "income_certificate", status: "rejected", version: 1 },
+      { type: "income_certificate", status: "verified", version: 2 },
+    ]);
+    assert.equal(verifiedRes.status, "eligible");
+    assert.equal(verifiedRes.eligible, true);
+    assert.equal(verifiedRes.conditions[2].result, "pass");
+    assert.equal(verifiedRes.documentsStatus.allVerified, true);
+    assert.equal(verifiedRes.missingItems.length, 0);
+  });
+
+  it("enforces ALMOST_ELIGIBLE_GAP_THRESHOLD (10%) with nothing missing and no waiver text", () => {
+    assert.equal(ALMOST_ELIGIBLE_GAP_THRESHOLD, 0.1);
+    const scholarship = {
+      minMarksPercentage: 75,
+      maxFamilyIncome: 200000,
+      requiredDocuments: ["marksheet"],
+    };
+    const verifiedDoc = [{ type: "marksheet", status: "verified" }];
+
+    // 70% vs 75% (gap 5 <= 7.5 = 10% of 75) with verified doc -> almost_eligible
+    const almostRes = evaluate(scholarship, { marks: 70, income: 150000 }, verifiedDoc);
+    assert.equal(almostRes.status, "almost_eligible");
+    assert.doesNotMatch(almostRes.summary, /waiver/i);
+
+    // Same 1 failure + missing document -> NOT almost_eligible (not_eligible)
+    const oneFailOneMissing = evaluate(scholarship, { marks: 70, income: 150000 }, []);
+    assert.equal(oneFailOneMissing.status, "not_eligible");
+
+    // Gap > 10% (60% vs 75%) -> not_eligible
+    const farFail = evaluate(scholarship, { marks: 60, income: 150000 }, verifiedDoc);
+    assert.equal(farFail.status, "not_eligible");
+  });
+
+  it("never invents default requiredDocuments and flags unconfigured scholarships as needs review", async () => {
+    const emptyDocsEval = evaluate({ minMarksPercentage: 70 }, { marks: 80 }, []);
+    assert.equal(emptyDocsEval.status, "eligible");
+    assert.equal(emptyDocsEval.documentsStatus.requiredCount, 0);
+
+    const origFindOne = ProviderProfile.findOne;
+    const origCreate = Scholarship.create;
+    ProviderProfile.findOne = () => ({ lean: async () => ({ organization: "Org" }) });
+    Scholarship.create = async (payload) => {
+      const doc = new Scholarship(payload);
+      await doc.validate();
+      return doc;
+    };
+
+    try {
+      const res = makeRes();
+      await providerScholarshipsController.createScholarship(
+        { user: { _id: new mongoose.Types.ObjectId(), name: "Provider" }, body: { title: "No Docs Yet" } },
+        res
+      );
+      assert.equal(res.statusCode, 201);
+      assert.deepEqual(res.body.scholarship.requiredDocuments, []);
+      assert.equal(res.body.scholarship.needsReview, true);
+      assert.equal(res.body.scholarship.reviewFlag, "needs review");
+    } finally {
+      ProviderProfile.findOne = origFindOne;
+      Scholarship.create = origCreate;
+    }
+  });
+});
+
+describe("eligibility explanation builder", () => {
+  it("produces exact English plainLanguage sentence for example missing-certificate case and never invents clauses", () => {
+    const scholarship = {
+      minMarksPercentage: 75,
+      maxFamilyIncome: 200000,
+      requiredDocuments: ["certificate"],
+    };
+    const profile = { marks: 80, income: 150000 };
+    const evalRes = evaluate(scholarship, profile, []);
+
+    assert.equal(evalRes.status, "incomplete");
+    const explanation = buildExplanation(evalRes, scholarship, "en");
+
+    assert.equal(explanation.language, "en");
+    assert.equal(explanation.generatedBy, "template");
+    assert.equal(
+      explanation.plainLanguage,
+      "Your academic percentage and family income satisfy the scholarship requirements. However, your required certificate is missing. Upload the certificate to complete the eligibility assessment."
+    );
+    assert.equal(explanation.conditions.length, 3);
+    assert.ok(explanation.conditions.every((c) => c.clause === null && c.officialText === "Official rule"));
+    assert.deepEqual(explanation.nextSteps, [
+      { type: "document", label: "certificate", page: "/documents" },
+    ]);
+  });
+
+  it("uses confirmed ruleSources only, supports Telugu and Hindi with exact numbers, and flags human review", () => {
+    assert.equal(TEMPLATE_REVIEW_STATUS.te, "needs human review");
+    assert.equal(TEMPLATE_REVIEW_STATUS.hi, "needs human review");
+
+    const scholarship = {
+      minMarksPercentage: 75,
+      maxFamilyIncome: 200000,
+      requiredDocuments: ["marksheet"],
+      ruleSources: [
+        {
+          rule: "marks",
+          clause: "Clause 4(b)",
+          officialText: "Applicant must score at least 75% in the qualifying examination.",
+          confirmedBy: new mongoose.Types.ObjectId(),
+          confirmedAt: new Date(),
+        },
+        {
+          rule: "income",
+          clause: "Clause 9(z)",
+          officialText: "Unconfirmed suggestion should never appear.",
+        },
+      ],
+    };
+    const profile = { marks: 70, income: 150000 };
+    const docs = [{ type: "marksheet", status: "verified" }];
+    const evalRes = evaluate(scholarship, profile, docs);
+    assert.equal(evalRes.status, "almost_eligible");
+
+    for (const lang of ["en", "te", "hi"]) {
+      const exp = buildExplanation(evalRes, scholarship, lang);
+      assert.equal(exp.language, lang);
+      assert.equal(exp.generatedBy, "template");
+      assert.match(exp.plainLanguage, /75%/);
+      assert.match(exp.plainLanguage, /70%/);
+      assert.match(exp.plainLanguage, /5%/);
+
+      const marksCond = exp.conditions.find((c) => /Academic marks/.test(c.label));
+      const incomeCond = exp.conditions.find((c) => /Family income/.test(c.label));
+      assert.equal(marksCond.clause, "Clause 4(b)");
+      assert.equal(marksCond.officialText, "Applicant must score at least 75% in the qualifying examination.");
+      assert.equal(incomeCond.clause, null);
+      assert.equal(incomeCond.officialText, "Official rule");
+    }
+  });
+
+  it("eligibility endpoint uses query lang or student preferredLanguage and adds explanation", async () => {
+    const origSchFindOne = Scholarship.findOne;
+    const origProfileFindOne = StudentProfile.findOne;
+    const origDocFind = Document.find;
+
+    const schId = new mongoose.Types.ObjectId();
+    Scholarship.findOne = async () => ({
+      toObject: () => ({
+        _id: schId,
+        title: "Language Check Grant",
+        minMarksPercentage: 75,
+        maxFamilyIncome: 200000,
+        requiredDocuments: ["certificate"],
+      }),
+    });
+    StudentProfile.findOne = () => ({
+      lean: async () => ({ marks: 80, income: 150000, preferredLanguage: "te" }),
+    });
+    Document.find = () => ({ lean: async () => [] });
+
+    try {
+      const resTe = makeRes();
+      await scholarshipController.checkEligibility(
+        { params: { id: String(schId) }, userId: new mongoose.Types.ObjectId(), query: {} },
+        resTe
+      );
+      assert.equal(resTe.statusCode, 200);
+      assert.equal(resTe.body.explanation.language, "te");
+      assert.equal(resTe.body.explanation.generatedBy, "template");
+
+      const resHi = makeRes();
+      await scholarshipController.checkEligibility(
+        { params: { id: String(schId) }, userId: new mongoose.Types.ObjectId(), query: { lang: "hi" } },
+        resHi
+      );
+      assert.equal(resHi.statusCode, 200);
+      assert.equal(resHi.body.explanation.language, "hi");
+      assert.match(resHi.body.explanation.plainLanguage, /हालांकि/);
+    } finally {
+      Scholarship.findOne = origSchFindOne;
+      StudentProfile.findOne = origProfileFindOne;
+      Document.find = origDocFind;
+    }
   });
 });
 
@@ -274,12 +488,14 @@ describe("draft visibility", () => {
     const origProfile = StudentProfile.findOne;
     const origApp = Application.find;
     const origSaved = SavedScholarship.find;
+    const origDocFind = Document.find;
     const origSchFind = Scholarship.find;
 
     let capturedQuery = null;
     StudentProfile.findOne = () => ({ lean: async () => ({}) });
     Application.find = () => ({ lean: async () => [] });
     SavedScholarship.find = () => ({ lean: async () => [] });
+    Document.find = () => ({ lean: async () => [] });
     Scholarship.find = (q) => {
       capturedQuery = q;
       return {
@@ -301,6 +517,67 @@ describe("draft visibility", () => {
       StudentProfile.findOne = origProfile;
       Application.find = origApp;
       SavedScholarship.find = origSaved;
+      Document.find = origDocFind;
+      Scholarship.find = origSchFind;
+    }
+  });
+
+  it("studentScholarshipsController.getScholarships returns real DB fields without hardcoded amount defaults", async () => {
+    const origProfile = StudentProfile.findOne;
+    const origApp = Application.find;
+    const origSaved = SavedScholarship.find;
+    const origDocFind = Document.find;
+    const origSchFind = Scholarship.find;
+
+    const schId = new mongoose.Types.ObjectId();
+    const createdAt = new Date("2026-11-15T10:00:00.000Z");
+
+    StudentProfile.findOne = () => ({ lean: async () => ({ marks: 85, income: 150000, state: "Karnataka", educationLevel: "undergraduate" }) });
+    Application.find = () => ({ lean: async () => [] });
+    SavedScholarship.find = () => ({ lean: async () => [] });
+    Document.find = () => ({ lean: async () => [] });
+    Scholarship.find = () => ({
+      sort: () => ({
+        lean: async () => [
+          {
+            _id: schId,
+            title: "Open Research Award",
+            provider: "Science Board",
+            amount: null,
+            amountPeriod: "year",
+            educationLevels: ["undergraduate"],
+            minMarksPercentage: 75,
+            maxFamilyIncome: 300000,
+            requiredDocuments: ["marksheet"],
+            totalSlots: 25,
+            createdAt,
+          },
+        ],
+      }),
+    });
+
+    try {
+      const res = makeRes();
+      await studentScholarshipsController.getScholarships(
+        { userId: new mongoose.Types.ObjectId(), query: {} },
+        res
+      );
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.scholarships.length, 1);
+      const item = res.body.scholarships[0];
+      assert.equal(item.rawAmount, null);
+      assert.equal(item.amount, "-");
+      assert.deepEqual(item.educationLevels, ["undergraduate"]);
+      assert.equal(item.minMarksPercentage, 75);
+      assert.equal(item.maxFamilyIncome, 300000);
+      assert.deepEqual(item.requiredDocuments, ["marksheet"]);
+      assert.equal(item.totalSlots, 25);
+      assert.equal(item.createdAt.toISOString(), createdAt.toISOString());
+    } finally {
+      StudentProfile.findOne = origProfile;
+      Application.find = origApp;
+      SavedScholarship.find = origSaved;
+      Document.find = origDocFind;
       Scholarship.find = origSchFind;
     }
   });
@@ -308,6 +585,7 @@ describe("draft visibility", () => {
   it("syncStudentEvaluations only evaluates published/active scholarships and skips drafts", async () => {
     const origProfile = StudentProfile.findOne;
     const origSchFind = Scholarship.find;
+    const origDocFind = Document.find;
     const origEvalFindOne = StudentEvaluation.findOne;
     const origEvalUpsert = StudentEvaluation.findOneAndUpdate;
     const origNotifCount = Notification.create;
@@ -320,6 +598,7 @@ describe("draft visibility", () => {
       capturedFilter = filter;
       return [];
     };
+    Document.find = async () => [];
     StudentEvaluation.findOne = async () => null;
     StudentEvaluation.findOneAndUpdate = async () => {
       evaluatedCount++;
@@ -332,6 +611,7 @@ describe("draft visibility", () => {
     } finally {
       StudentProfile.findOne = origProfile;
       Scholarship.find = origSchFind;
+      Document.find = origDocFind;
       StudentEvaluation.findOne = origEvalFindOne;
       StudentEvaluation.findOneAndUpdate = origEvalUpsert;
       Notification.create = origNotifCount;
@@ -542,7 +822,7 @@ describe("help bot", () => {
     }
   });
 
-  it("askQuestion response message avoids statutory documents or AI wording", async () => {
+  it("askQuestion response uses Scholarship AI Assistant branding without statutory documents wording", async () => {
     const origProfile = StudentProfile.findOne;
     const origDoc = Document.find;
     const origApp = Application.find;
@@ -560,13 +840,91 @@ describe("help bot", () => {
         res
       );
       assert.equal(res.statusCode, 200);
-      assert.doesNotMatch(res.body.message, /retrieved from statutory documents|\bAI\b/i);
-      assert.match(res.body.answer, /Scholarship Help \(automated answers\)/);
+      assert.doesNotMatch(res.body.message, /retrieved from statutory documents/i);
+      assert.match(res.body.answer, /Scholarship AI Assistant/);
     } finally {
       StudentProfile.findOne = origProfile;
       Document.find = origDoc;
       Application.find = origApp;
       StudentQuestion.create = origQCreate;
+    }
+  });
+
+  it("generateAssistantAnswer lists eligible published scholarships, income limits, and required documents from DB", async () => {
+    const origProfile = StudentProfile.findOne;
+    const origDoc = Document.find;
+    const origApp = Application.find;
+    const origSchFind = Scholarship.find;
+
+    StudentProfile.findOne = () => ({
+      lean: async () => ({
+        income: 180000,
+        marks: 82,
+        category: "OBC",
+        state: "Karnataka",
+        educationLevel: "Undergraduate",
+      }),
+    });
+    Document.find = () => ({
+      lean: async () => [
+        { type: "Marksheet", status: "verified" },
+        { type: "Income Certificate", status: "verified" },
+      ],
+    });
+    Application.find = () => ({ populate: () => ({ lean: async () => [] }) });
+    Scholarship.find = () => ({
+      lean: async () => [
+        {
+          title: "Karnataka Merit Grant",
+          maxFamilyIncome: 250000,
+          minMarksPercentage: 75,
+          eligibleStates: ["Karnataka"],
+          eligibleCategories: ["OBC", "General"],
+          educationLevels: ["Undergraduate"],
+          requiredDocuments: ["Marksheet", "Income Certificate"],
+          amount: 50000,
+          amountPeriod: "year",
+        },
+      ],
+    });
+
+    try {
+      const eligRes = await generateAssistantAnswer("Which scholarships am I eligible for?", new mongoose.Types.ObjectId());
+      assert.match(eligRes.answer, /Karnataka Merit Grant/);
+      assert.match(eligRes.answer, /50,000/);
+
+      const incRes = await generateAssistantAnswer("What is the family income limit?", new mongoose.Types.ObjectId());
+      assert.match(incRes.answer, /2,50,000/);
+      assert.match(incRes.answer, /within limit/);
+
+      const docRes = await generateAssistantAnswer("What documents are required for scholarship applications?", new mongoose.Types.ObjectId());
+      assert.match(docRes.answer, /Marksheet, Income Certificate/);
+      assert.match(docRes.answer, /\*\*2\*\* uploaded document\(s\), \*\*2\*\* verified/);
+    } finally {
+      StudentProfile.findOne = origProfile;
+      Document.find = origDoc;
+      Application.find = origApp;
+      Scholarship.find = origSchFind;
+    }
+  });
+
+  it("clearQuestions removes chat history for the authenticated student", async () => {
+    const origDeleteMany = StudentQuestion.deleteMany;
+    let capturedFilter = null;
+    StudentQuestion.deleteMany = async (filter) => {
+      capturedFilter = filter;
+      return { deletedCount: 2 };
+    };
+
+    try {
+      const userId = new mongoose.Types.ObjectId();
+      const res = makeRes();
+      await studentAssistantController.clearQuestions({ userId }, res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.ok, true);
+      assert.deepEqual(capturedFilter, { userId: String(userId) });
+    } finally {
+      StudentQuestion.deleteMany = origDeleteMany;
     }
   });
 
@@ -956,6 +1314,7 @@ describe("recommendations fallback", () => {
     const origUserFindById = User.findById;
     const origProfileFindOne = StudentProfile.findOne;
     const origSchFind = Scholarship.find;
+    const origDocFind = Document.find;
     const origAiUrl = process.env.AI_SERVICE_URL;
     const origJwtSecret = process.env.JWT_SECRET;
 
@@ -965,6 +1324,7 @@ describe("recommendations fallback", () => {
     const token = jwt.sign({ userId: String(userId) }, process.env.JWT_SECRET);
 
     User.findById = () => ({ select: async () => ({ _id: userId, role: "student" }) });
+    Document.find = async () => [];
     StudentProfile.findOne = async () => ({
       userId,
       state: "Karnataka",
@@ -1033,6 +1393,7 @@ describe("recommendations fallback", () => {
       User.findById = origUserFindById;
       StudentProfile.findOne = origProfileFindOne;
       Scholarship.find = origSchFind;
+      Document.find = origDocFind;
       if (origAiUrl === undefined) delete process.env.AI_SERVICE_URL;
       else process.env.AI_SERVICE_URL = origAiUrl;
       if (origJwtSecret === undefined) delete process.env.JWT_SECRET;

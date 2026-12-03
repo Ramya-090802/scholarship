@@ -40,6 +40,7 @@ const allowedProfileFields = [
   "guardianOccupation",
   "familyMembers",
   "category",
+  "preferredLanguage",
 ];
 
 function formatSectionsData(raw, user, calculatedAge) {
@@ -47,13 +48,14 @@ function formatSectionsData(raw, user, calculatedAge) {
     dateOfBirth: raw.dateOfBirth ? new Date(raw.dateOfBirth).toISOString().split("T")[0] : "",
     age: calculatedAge,
     gender: raw.gender || "prefer_not_to_say",
-    category: raw.category || "General",
+    category: raw.category || "",
     state: raw.state || "",
     district: raw.district || "",
     pincode: raw.pincode || "",
     address: raw.address || "",
     mobile: raw.mobile || "",
     disability: Boolean(raw.disability),
+    preferredLanguage: raw.preferredLanguage || "en",
     interests: Array.isArray(raw.interests) ? raw.interests : [],
     interestsText: Array.isArray(raw.interests) ? raw.interests.join(", ") : (raw.interests || ""),
   };
@@ -200,6 +202,10 @@ export const studentProfileController = {
         const m = allowedUpdates.marksPercentage === "" || allowedUpdates.marksPercentage === null ? null : Number(allowedUpdates.marksPercentage);
         allowedUpdates.marks = m;
         allowedUpdates.marksPercentage = m;
+      }
+
+      if (allowedUpdates.category === "") {
+        allowedUpdates.category = null;
       }
 
       if (allowedUpdates.level !== undefined) {

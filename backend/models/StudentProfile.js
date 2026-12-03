@@ -210,6 +210,12 @@ const studentProfileSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    preferredLanguage: {
+      type: String,
+      enum: ["en", "te", "hi"],
+      default: "en",
+    },
   },
   { timestamps: true }
 );

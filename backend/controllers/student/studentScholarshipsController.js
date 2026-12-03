@@ -4,97 +4,18 @@ import StudentProfile from "../../models/StudentProfile.js";
 import Application from "../../models/Application.js";
 import SavedScholarship from "../../models/SavedScholarship.js";
 import Document from "../../models/Document.js";
-import { evaluate as evaluateRules } from "../../services/ruleEngine.js";
+import { logRecommendationEvents } from "../../models/RecommendationEvent.js";
+import { evaluate as evaluateRules, PUBLISHED_SCHOLARSHIP_FILTER } from "../../services/eligibility.js";
+import { buildExplanation, normalizeLanguage } from "../../services/eligibilityExplanation.js";
 import { getDaysLeft } from "../../utils/timezone.js";
 import { DOC_TYPES } from "../../config/documentTypes.js";
 import { invalidateStudentCache } from "./studentOverviewController.js";
 
 /**
- * Builds detailed rules array for frontend breakdown table
+ * Builds detailed rules array for frontend breakdown table using shared eligibility engine.
  */
 function buildDetailedRules(scholarship, profile) {
-  const rules = [];
-
-  // 1. Family Income Rule
-  if (scholarship.maxFamilyIncome != null) {
-    const rawIncome = profile?.income != null ? Number(profile.income) : (profile?.annualFamilyIncome ?? profile?.familyIncome ?? null);
-    const studentVal = rawIncome != null && !isNaN(rawIncome) ? rawIncome : null;
-    const ok = studentVal != null && studentVal <= scholarship.maxFamilyIncome;
-    const missing = studentVal == null;
-    rules.push({
-      rule: "Family income",
-      clauseRef: "Official eligibility rule – income limit",
-      requirement: `Family income ≤ ₹${Number(scholarship.maxFamilyIncome).toLocaleString("en-IN")}`,
-      studentValue: studentVal != null ? `₹${Number(studentVal).toLocaleString("en-IN")}` : "Not provided",
-      passed: missing ? null : ok,
-      missing,
-    });
-  }
-
-  // 2. Academic Marks Rule
-  if (scholarship.minMarksPercentage != null && scholarship.minMarksPercentage > 0) {
-    const rawMarks = profile?.marks != null ? Number(profile.marks) : (profile?.marksPercentage != null ? Number(profile.marksPercentage) : null);
-    const studentVal = rawMarks != null && !isNaN(rawMarks) ? rawMarks : null;
-    const ok = studentVal != null && studentVal >= scholarship.minMarksPercentage;
-    const missing = studentVal == null;
-    rules.push({
-      rule: "Academic marks",
-      clauseRef: "Official eligibility rule – minimum marks",
-      requirement: `Minimum ${scholarship.minMarksPercentage}% in previous exam`,
-      studentValue: studentVal != null ? `${studentVal}%` : "Not provided",
-      passed: missing ? null : ok,
-      missing,
-    });
-  }
-
-  // 3. Education Level Rule
-  if (scholarship.educationLevels && scholarship.educationLevels.length > 0) {
-    const level = (profile?.educationLevel || profile?.level || "").trim().toLowerCase();
-    const ok = level ? scholarship.educationLevels.some((l) => l.toLowerCase() === level) : false;
-    const missing = !level;
-    rules.push({
-      rule: "Education level",
-      clauseRef: "Official eligibility rule – course level",
-      requirement: scholarship.educationLevels.join(", "),
-      studentValue: level || "Not provided",
-      passed: missing ? null : ok,
-      missing,
-    });
-  }
-
-  // 4. Category / Caste Rule
-  if (scholarship.eligibleCategories && scholarship.eligibleCategories.length > 0) {
-    const category = (profile?.category || "").trim();
-    const ok = category && category !== "Prefer not to say"
-      ? scholarship.eligibleCategories.some((c) => c.toLowerCase() === category.toLowerCase())
-      : false;
-    const missing = !category || category === "Prefer not to say";
-    rules.push({
-      rule: "Category / caste",
-      clauseRef: "Official eligibility rule – eligible categories",
-      requirement: scholarship.eligibleCategories.join(", "),
-      studentValue: category || "Not provided",
-      passed: missing ? null : ok,
-      missing,
-    });
-  }
-
-  // 5. State Residency Rule (if specified)
-  if (scholarship.eligibleStates && scholarship.eligibleStates.length > 0) {
-    const state = (profile?.state || "").trim().toLowerCase();
-    const ok = state ? scholarship.eligibleStates.some((s) => s.toLowerCase() === state) : false;
-    const missing = !state;
-    rules.push({
-      rule: "State residency",
-      clauseRef: "Official eligibility rule – state domicile",
-      requirement: scholarship.eligibleStates.join(", "),
-      studentValue: profile?.state || "Not provided",
-      passed: missing ? null : ok,
-      missing,
-    });
-  }
-
-  return rules;
+  return evaluateRules(scholarship, profile).rulesChecked;
 }
 
 /**
@@ -115,13 +36,12 @@ export const studentScholarshipsController = {
     const statusFilter = req.query.status || "all";
 
     try {
-      const [profile, userApps, savedRecords, allScholarships] = await Promise.all([
+      const [profile, userApps, savedRecords, userDocs, allScholarships] = await Promise.all([
         StudentProfile.findOne({ userId }).lean(),
         Application.find({ $or: [{ studentId: userId }, { userId }] }).lean(),
         SavedScholarship.find({ $or: [{ userId }, { studentId: userId }] }).lean(),
-        Scholarship.find({
-          $or: [{ status: "published" }, { isActive: true }],
-        }).sort({ deadline: 1 }).lean(),
+        Document.find({ $or: [{ userId }, { studentId: userId }] }).lean(),
+        Scholarship.find(PUBLISHED_SCHOLARSHIP_FILTER).sort({ deadline: 1 }).lean(),
       ]);
 
       const appByScholarship = new Map();
@@ -136,8 +56,8 @@ export const studentScholarshipsController = {
       const savedSet = new Set(savedRecords.map((s) => String(s.scholarshipId)));
 
       const evaluatedItems = allScholarships.map((s) => {
-        const evalRes = evaluateRules(s, profile);
-        const detailedRules = buildDetailedRules(s, profile);
+        const evalRes = evaluateRules(s, profile, userDocs);
+        const detailedRules = evalRes.rulesChecked;
         const daysLeft = getDaysLeft(s.deadline);
         const app = appByScholarship.get(String(s._id)) || null;
         const isSaved = savedSet.has(String(s._id));
@@ -148,9 +68,13 @@ export const studentScholarshipsController = {
           title: s.title,
           provider: s.provider,
           description: s.description,
-          amount: s.amount ? `₹${Number(s.amount).toLocaleString("en-IN")}/${s.amountPeriod || "year"}` : "₹50,000/year",
-          rawAmount: s.amount || 50000,
+          amount:
+            s.amount != null
+              ? `₹${Number(s.amount).toLocaleString("en-IN")}${s.amountPeriod && s.amountPeriod !== "one_time" ? `/${s.amountPeriod}` : ""}`
+              : "-",
+          rawAmount: s.amount ?? null,
           amountPeriod: s.amountPeriod || "year",
+          awardAmount: s.awardAmount || null,
           deadline: s.deadline,
           daysLeft,
           matchScore: evalRes.matchScore,
@@ -163,8 +87,20 @@ export const studentScholarshipsController = {
           application: app,
           rules: detailedRules.length > 0 ? detailedRules : evalRes.rulesChecked,
           rulesChecked: detailedRules.length > 0 ? detailedRules : evalRes.rulesChecked,
-          requiredDocuments: s.requiredDocuments || ["marksheet", "income_certificate", "id_proof"],
+          conditions: evalRes.conditions,
+          missingItems: evalRes.missingItems,
+          documentsStatus: evalRes.documentsStatus,
+          requiredDocuments: Array.isArray(s.requiredDocuments) ? s.requiredDocuments : [],
+          educationLevels: Array.isArray(s.educationLevels) ? s.educationLevels : [],
+          eligibleCourses: Array.isArray(s.eligibleCourses) ? s.eligibleCourses : [],
+          eligibleStates: Array.isArray(s.eligibleStates) ? s.eligibleStates : [],
+          eligibleCategories: Array.isArray(s.eligibleCategories) ? s.eligibleCategories : [],
+          minMarksPercentage: s.minMarksPercentage ?? null,
+          maxFamilyIncome: s.maxFamilyIncome ?? null,
+          totalSlots: s.totalSlots ?? null,
+          applicationUrl: s.applicationUrl || null,
           sourceUrl: s.sourceUrl || null,
+          createdAt: s.createdAt || null,
         };
       });
 
@@ -237,7 +173,7 @@ export const studentScholarshipsController = {
       const userId = req.userId || req.user?._id;
 
       const [scholarship, profile, userDocs] = await Promise.all([
-        Scholarship.findById(id).lean(),
+        Scholarship.findOne({ _id: id, ...PUBLISHED_SCHOLARSHIP_FILTER }).lean(),
         StudentProfile.findOne({ userId }).lean(),
         Document.find({ $or: [{ userId }, { studentId: userId }] }).lean(),
       ]);
@@ -246,17 +182,23 @@ export const studentScholarshipsController = {
         return res.status(404).json({ ok: false, message: "Scholarship not found." });
       }
 
-      const evalRes = evaluateRules(scholarship, profile);
-      const detailedRules = buildDetailedRules(scholarship, profile);
+      const evalRes = evaluateRules(scholarship, profile, userDocs);
+      const detailedRules = evalRes.rulesChecked;
 
-      const reqDocs = scholarship.requiredDocuments || ["marksheet", "income_certificate", "id_proof"];
-      const uploadedTypes = new Set(userDocs.map((d) => d.type));
-      const missingDocs = reqDocs.filter((d) => !uploadedTypes.has(d));
+      const reqDocs = Array.isArray(scholarship.requiredDocuments)
+        ? scholarship.requiredDocuments.filter(Boolean)
+        : [];
+      const missingDocs = (evalRes.documentsStatus?.items || [])
+        .filter((d) => d.result !== "pass")
+        .map((d) => d.key);
+      const language = normalizeLanguage(req.query?.lang || req.query?.language || profile?.preferredLanguage);
+      const explanation = buildExplanation(evalRes, scholarship, language);
 
       return res.json({
         ok: true,
         scholarship: {
           ...scholarship,
+          requiredDocuments: reqDocs,
           daysLeft: getDaysLeft(scholarship.deadline),
         },
         eligibilityStatus: evalRes.status,
@@ -266,7 +208,11 @@ export const studentScholarshipsController = {
         conditionsMet: evalRes.conditionsMet,
         rulesChecked: detailedRules,
         rules: detailedRules,
+        conditions: evalRes.conditions,
+        missingItems: evalRes.missingItems,
+        documentsStatus: evalRes.documentsStatus,
         missingDocuments: missingDocs,
+        explanation,
       });
     } catch (err) {
       console.error("Get scholarship eligibility error:", err);
@@ -286,7 +232,7 @@ export const studentScholarshipsController = {
         return res.status(400).json({ ok: false, message: "scholarshipId is required." });
       }
 
-      const scholarship = await Scholarship.findById(scholarshipId);
+      const scholarship = await Scholarship.findOne({ _id: scholarshipId, ...PUBLISHED_SCHOLARSHIP_FILTER });
       if (!scholarship) {
         return res.status(404).json({ ok: false, message: "Scholarship not found." });
       }
@@ -307,6 +253,13 @@ export const studentScholarshipsController = {
         studentId: userId,
         scholarshipId,
       });
+
+      logRecommendationEvents({
+        userId,
+        scholarshipId,
+        event: "saved",
+        source: "student_scholarships",
+      }).catch(() => {});
 
       invalidateStudentCache(userId);
       return res.status(201).json({ ok: true, saved: true, message: "Scholarship saved successfully." });
@@ -357,7 +310,7 @@ export const studentScholarshipsController = {
         .lean();
 
       const scholarships = saved
-        .filter((s) => s.scholarshipId)
+        .filter((s) => s.scholarshipId && s.scholarshipId.status === "published" && s.scholarshipId.isActive !== false)
         .map((s) => ({
           ...s.scholarshipId,
           saved: true,
@@ -383,16 +336,20 @@ export const studentScholarshipsController = {
         return res.status(400).json({ ok: false, message: "Provide at least two scholarship IDs to compare." });
       }
 
-      const [scholarships, profile] = await Promise.all([
-        Scholarship.find({ _id: { $in: ids } }).lean(),
+      const [scholarships, profile, userDocs] = await Promise.all([
+        Scholarship.find({ _id: { $in: ids }, ...PUBLISHED_SCHOLARSHIP_FILTER }).lean(),
         StudentProfile.findOne({ userId }).lean(),
+        Document.find({ $or: [{ userId }, { studentId: userId }] }).lean(),
       ]);
 
-      const comparisons = scholarships.map((s) => ({
-        scholarship: s,
-        eligibility: evaluateRules(s, profile),
-        rules: buildDetailedRules(s, profile),
-      }));
+      const comparisons = scholarships.map((s) => {
+        const eligibility = evaluateRules(s, profile, userDocs);
+        return {
+          scholarship: s,
+          eligibility,
+          rules: eligibility.rulesChecked,
+        };
+      });
 
       return res.json({ ok: true, comparisons });
     } catch (err) {
@@ -410,7 +367,7 @@ export const studentScholarshipsController = {
       const userId = String(req.userId || req.user?._id);
 
       const [scholarship, profile, userDocs] = await Promise.all([
-        Scholarship.findById(id).lean(),
+        Scholarship.findOne({ _id: id, ...PUBLISHED_SCHOLARSHIP_FILTER }).lean(),
         StudentProfile.findOne({ userId }).lean(),
         Document.find({ $or: [{ userId }, { studentId: userId }] }).lean(),
       ]);
@@ -420,7 +377,9 @@ export const studentScholarshipsController = {
       }
 
       const uploadedDocTypes = new Set(userDocs.map((d) => d.type));
-      const requiredDocs = scholarship.requiredDocuments || ["marksheet", "income_certificate", "id_proof"];
+      const requiredDocs = Array.isArray(scholarship.requiredDocuments)
+        ? scholarship.requiredDocuments.filter(Boolean)
+        : [];
 
       const docChecklist = requiredDocs.map((dt) => ({
         type: dt,

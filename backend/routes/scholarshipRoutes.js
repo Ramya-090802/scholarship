@@ -10,6 +10,7 @@ import SavedScholarship from "../models/SavedScholarship.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireRole } from "../middleware/roles.js";
 import { evaluate, checkEligibility, hasStateRestriction, hasCategoryRestriction, PUBLISHED_SCHOLARSHIP_FILTER } from "../services/eligibility.js";
+import { buildExplanation, normalizeLanguage } from "../services/eligibilityExplanation.js";
 import { tokenizeQuery } from "../services/matching.js";
 import { DOC_TYPES } from "../config/documentTypes.js";
 
@@ -45,9 +46,10 @@ router.get("/", async (req, res) => {
 // ─── GET /scholarships/recommendations — personalised for logged-in student ───
 router.get("/recommendations", requireAuth, async (req, res) => {
   try {
-    const [scholarships, profile, userApps, savedList] = await Promise.all([
+    const [scholarships, profile, userDocs, userApps, savedList] = await Promise.all([
       Scholarship.find(PUBLISHED_SCHOLARSHIP_FILTER).sort({ deadline: 1 }),
       StudentProfile.findOne({ userId: req.userId }),
+      Document.find({ userId: req.userId }).lean(),
       Application.find({ studentId: req.userId, status: { $ne: "withdrawn" } }),
       SavedScholarship.find({ userId: req.userId })
     ]);
@@ -56,7 +58,7 @@ router.get("/recommendations", requireAuth, async (req, res) => {
     const savedSet = new Set(savedList.map(s => String(s.scholarshipId)));
 
     const results = scholarships.map(s => {
-      const elig = checkEligibility(s, profile);
+      const elig = checkEligibility(s, profile, userDocs);
       const isApplied = appliedSet.has(String(s._id));
       const isSaved = savedSet.has(String(s._id));
       return {
@@ -75,7 +77,10 @@ router.get("/recommendations", requireAuth, async (req, res) => {
         eligible:   elig.eligible,
         applied:    isApplied,
         saved:      isSaved,
-        rulesChecked: elig.rulesChecked
+        rulesChecked: elig.rulesChecked,
+        conditions: elig.conditions,
+        missingItems: elig.missingItems,
+        documentsStatus: elig.documentsStatus,
       };
     });
 
@@ -121,39 +126,11 @@ router.get("/:id/eligibility", requireAuth, async (req, res) => {
 
     if (!scholarship) return res.status(404).json({ message: "Scholarship not found" });
 
-    const result = evaluate(scholarship, profile);
+    const result = evaluate(scholarship, profile, userDocs);
+    const language = normalizeLanguage(req.query?.lang || req.query?.language || profile?.preferredLanguage);
+    const explanation = buildExplanation(result, scholarship, language);
 
-    // Build "what to do next" (Section 4.2)
-    const whatToDoNext = [];
-    const missingFields = result.rulesChecked.filter((r) => r.missing);
-    for (const mf of missingFields) {
-      if (mf.rule === "Family income") {
-        whatToDoNext.push({ type: "field", field: "income", label: "Annual Family Income", page: "/profile?section=financial" });
-      } else if (mf.rule === "Academic marks") {
-        whatToDoNext.push({ type: "field", field: "marks", label: "Academic Marks Percentage", page: "/profile?section=academic" });
-      } else if (mf.rule === "State residency") {
-        whatToDoNext.push({ type: "field", field: "state", label: "Home State", page: "/profile?section=personal" });
-      } else if (mf.rule === "Education level") {
-        whatToDoNext.push({ type: "field", field: "level", label: "Course Level", page: "/profile?section=academic" });
-      } else if (mf.rule === "Category / caste" || mf.rule === "Social category") {
-        whatToDoNext.push({ type: "field", field: "category", label: "Social Category", page: "/profile?section=personal" });
-      }
-    }
-
-    // Check required documents for "what to do next"
-    const reqDocs = scholarship.requiredDocuments || ["marksheet", "income_certificate", "id_proof"];
-    const uploadedTypes = new Set((userDocs || []).map((d) => d.type));
-    for (const dt of reqDocs) {
-      if (!uploadedTypes.has(dt)) {
-        const meta = DOC_TYPES[dt];
-        whatToDoNext.push({
-          type: "document",
-          documentType: dt,
-          label: meta?.label || dt,
-          page: "/documents",
-        });
-      }
-    }
+    const whatToDoNext = Array.isArray(result.missingItems) ? result.missingItems : [];
 
     // Exact gap calculation for almost_eligible (Section 4.2)
     let exactGap = null;
@@ -201,6 +178,10 @@ router.get("/:id/eligibility", requireAuth, async (req, res) => {
       matchScore: result.matchScore,
       conditionsMet: result.conditionsMet,
       rulesChecked: result.rulesChecked,
+      conditions: result.conditions,
+      missingItems: result.missingItems,
+      documentsStatus: result.documentsStatus,
+      explanation,
       missingFields: result.rulesChecked.filter((r) => r.missing).map((r) => r.rule),
       failedRules: result.rulesChecked.filter((r) => r.passed === false).map((r) => r.rule),
       note: "Eligibility is decided only by the scholarship's official published rules. AI is not involved in this result.",
@@ -426,7 +407,18 @@ router.use(requireAuth, requireRole("admin", "superadmin", "provider"));
 // GET /scholarships/admin/all — admin sees everything
 router.get("/admin/all", async (req, res) => {
   try {
-    const scholarships = await Scholarship.find().sort({ createdAt: -1 });
+    const rawScholarships = await Scholarship.find().sort({ createdAt: -1 });
+    const scholarships = rawScholarships.map((doc) => {
+      const s = doc.toObject();
+      const reqDocs = Array.isArray(s.requiredDocuments) ? s.requiredDocuments.filter(Boolean) : [];
+      const needsReview = reqDocs.length === 0;
+      return {
+        ...s,
+        requiredDocuments: reqDocs,
+        needsReview,
+        reviewFlag: needsReview ? "needs review" : null,
+      };
+    });
     res.json({ count: scholarships.length, scholarships });
   } catch (err) {
     res.status(500).json({ message: "Unable to retrieve scholarship records" });
